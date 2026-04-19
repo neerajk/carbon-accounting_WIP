@@ -1,304 +1,153 @@
-"""
-pipeline/visualise.py
-=====================
-All visualisation utilities:
-
-  1. per_patch_visual()      — side-by-side RGB + canopy height heatmap per patch
-  2. embedding_heatmap()     — PCA of DINOv3 tokens → RGB heatmap (like paper Fig.)
-  3. mosaic_visual()         — full-scene: RGB | canopy height mosaic | embedding PCA
-  4. save_geotiff()          — write georeferenced output GeoTIFF
-"""
+"""pipeline/visualise.py — 6-panel carbon accounting visualization."""
 
 from __future__ import annotations
 from pathlib import Path
-from typing import List, Optional
-
+from typing import Optional
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+from matplotlib.colors import Normalize, BoundaryNorm, ListedColormap
 import matplotlib.cm as cm
-from matplotlib.colors import Normalize
-from sklearn.decomposition import PCA
 import rasterio
-from rasterio.transform import from_bounds
 
-from .tiling import Patch
+from .carbon import CLASS_NAMES
+
+FOREST_COLORS = {
+    0: "#888888",   # Non-forest / unknown
+    1: "#1a7a1a",   # Sal Forest — dark green
+    2: "#c8b400",   # Chir Pine — yellow
+    3: "#8B4513",   # Oak Banj  — brown
+    4: "#add8e6",   # High Alpine — light blue
+}
 
 
-# ─── helpers ─────────────────────────────────────────────────────────────────
+def _colorbar(ax, cmap, vmin, vmax, label):
+    sm = cm.ScalarMappable(cmap=cmap, norm=Normalize(vmin=vmin, vmax=vmax))
+    sm.set_array([])
+    cb = plt.colorbar(sm, ax=ax, fraction=0.046, pad=0.04)
+    cb.set_label(label, fontsize=8)
 
-def _apply_colormap(array: np.ndarray, cmap_name: str, vmin=None, vmax=None) -> np.ndarray:
-    """Float array → uint8 (H, W, 3) RGB image via colormap."""
-    vmin = vmin if vmin is not None else np.nanmin(array)
-    vmax = vmax if vmax is not None else np.nanmax(array)
+
+def _apply_cmap(arr, cmap, vmin=None, vmax=None):
+    vmin = vmin if vmin is not None else float(np.nanmin(arr))
+    vmax = vmax if vmax is not None else float(np.nanmax(arr))
     norm = Normalize(vmin=vmin, vmax=vmax)
-    cmap = cm.get_cmap(cmap_name)
-    rgba = cmap(norm(array))                    # (H, W, 4)
+    rgba = cm.get_cmap(cmap)(norm(arr))
     return (rgba[:, :, :3] * 255).astype(np.uint8)
 
 
-def _colorbar_legend(
-    ax: plt.Axes,
-    cmap_name: str,
-    vmin: float,
-    vmax: float,
-    label: str,
-):
-    """Add a colourbar to a matplotlib axes."""
-    norm = Normalize(vmin=vmin, vmax=vmax)
-    sm = cm.ScalarMappable(cmap=cmap_name, norm=norm)
-    sm.set_array([])
-    cbar = plt.colorbar(sm, ax=ax, fraction=0.046, pad=0.04)
-    cbar.set_label(label, fontsize=9)
+def _forest_class_rgb(forest_class: np.ndarray) -> np.ndarray:
+    h, w = forest_class.shape
+    rgb = np.zeros((h, w, 3), dtype=np.uint8)
+    for code, hex_color in FOREST_COLORS.items():
+        r, g, b = int(hex_color[1:3], 16), int(hex_color[3:5], 16), int(hex_color[5:7], 16)
+        mask = forest_class == code
+        rgb[mask] = [r, g, b]
+    return rgb
 
 
-# ─── 1. per-patch side-by-side visual ────────────────────────────────────────
-
-def per_patch_visual(
-    patch: Patch,
-    pred: np.ndarray,
-    emb: Optional[np.ndarray],
+def visualize_patch(
+    esri_rgb: np.ndarray,
+    dem: np.ndarray,
+    chm: np.ndarray,
+    forest_class: np.ndarray,
+    agb: np.ndarray,
+    carbon_density: np.ndarray,
+    patch_name: str,
     out_dir: Path,
-    cfg: dict,
+    stats: Optional[dict] = None,
+    cfg: dict = None,
 ):
     """
-    Save a figure with up to 3 panels:
-      [RGB] | [Canopy Height Heatmap] | [Embedding PCA Heatmap]
+    Save a 6-panel figure:
+      [ESRI RGB] [Canopy Height] [DEM]
+      [Forest Class] [AGB] [Carbon Density]
     """
-    cmap_height = cfg["output"].get("colormap", "viridis")
-    cmap_emb = cfg["output"].get("embedding_colormap", "turbo")
-    save_emb = cfg["output"].get("save_embedding_heatmap", True)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    ncols = 3 if (save_emb and emb is not None) else 2
-    fig, axes = plt.subplots(1, ncols, figsize=(6 * ncols, 5.5), dpi=120)
-    fig.suptitle(f"Patch {patch.patch_idx:04d}  "
-                 f"(rows {patch.row_start}–{patch.row_end}, "
-                 f"cols {patch.col_start}–{patch.col_end})",
-                 fontsize=11, fontweight="bold")
+    cmap_chm = cfg["output"].get("colormap_chm", "viridis") if cfg else "viridis"
+    cmap_carbon = cfg["output"].get("colormap_carbon", "hot_r") if cfg else "hot_r"
 
-    # Panel 1: RGB
-    axes[0].imshow(patch.array)
-    axes[0].set_title("Input RGB", fontsize=10)
+    fig, axes = plt.subplots(2, 3, figsize=(18, 12), dpi=130)
+    fig.suptitle(f"Carbon Accounting — {patch_name}", fontsize=14, fontweight="bold")
+    axes = axes.flatten()
+
+    # Panel 1: ESRI RGB
+    axes[0].imshow(esri_rgb)
+    axes[0].set_title("ESRI Satellite (RGB)", fontsize=11)
     axes[0].axis("off")
 
-    # Panel 2: Canopy height heatmap
-    vmin, vmax = 0.0, max(float(np.nanmax(pred)), 1.0)
-    height_rgb = _apply_colormap(pred, cmap_height, vmin=vmin, vmax=vmax)
-    im = axes[1].imshow(height_rgb)
-    axes[1].set_title("Canopy Height (m)", fontsize=10)
+    # Panel 2: Canopy Height
+    chm_vmax = max(float(np.nanmax(chm)), 1.0)
+    axes[1].imshow(_apply_cmap(chm, cmap_chm, 0, chm_vmax))
+    axes[1].set_title("Canopy Height — CHMv2 (m)", fontsize=11)
     axes[1].axis("off")
-    _colorbar_legend(axes[1], cmap_height, vmin, vmax, "Height (m)")
+    _colorbar(axes[1], cmap_chm, 0, chm_vmax, "Height (m)")
 
-    # Panel 3: Embedding PCA heatmap (paper-style)
-    if ncols == 3:
-        emb_rgb = _embedding_pca_rgb(emb, pred.shape, cmap_emb)
-        axes[2].imshow(emb_rgb)
-        axes[2].set_title("DINOv3 Embeddings (PCA)", fontsize=10)
-        axes[2].axis("off")
+    # Panel 3: DEM
+    dem_min, dem_max = float(np.nanmin(dem)), float(np.nanmax(dem))
+    axes[2].imshow(_apply_cmap(dem, "terrain", dem_min, dem_max))
+    axes[2].set_title("DEM — Elevation (m)", fontsize=11)
+    axes[2].axis("off")
+    _colorbar(axes[2], "terrain", dem_min, dem_max, "Elevation (m)")
 
-    plt.tight_layout()
-    out_path = out_dir / f"patch_{patch.patch_idx:04d}.png"
+    # Panel 4: Forest Classification
+    axes[3].imshow(_forest_class_rgb(forest_class))
+    axes[3].set_title("Forest Classification (DEM-based)", fontsize=11)
+    axes[3].axis("off")
+    legend_patches = [
+        mpatches.Patch(color=FOREST_COLORS[code], label=name)
+        for code, name in CLASS_NAMES.items()
+        if np.any(forest_class == code)
+    ]
+    axes[3].legend(handles=legend_patches, loc="lower right", fontsize=7, framealpha=0.8)
+
+    # Panel 5: AGB
+    agb_vmax = max(float(np.nanmax(agb)), 1.0)
+    axes[4].imshow(_apply_cmap(agb, "YlGn", 0, agb_vmax))
+    axes[4].set_title("Above-Ground Biomass (Mg/ha)", fontsize=11)
+    axes[4].axis("off")
+    _colorbar(axes[4], "YlGn", 0, agb_vmax, "AGB (Mg/ha)")
+
+    # Panel 6: Carbon Density
+    c_vmax = max(float(np.nanmax(carbon_density)), 1.0)
+    axes[5].imshow(_apply_cmap(carbon_density, cmap_carbon, 0, c_vmax))
+    axes[5].set_title("Carbon Density (MgC/ha)", fontsize=11)
+    axes[5].axis("off")
+    _colorbar(axes[5], cmap_carbon, 0, c_vmax, "Carbon (MgC/ha)")
+
+    # Stats annotation
+    if stats:
+        summary = (
+            f"CHM mean: {stats['chm_mean_m']}m  max: {stats['chm_max_m']}m\n"
+            f"DEM mean: {stats['dem_mean_m']}m\n"
+            f"AGB mean: {stats['agb_mean_mgha']} Mg/ha\n"
+            f"Carbon mean: {stats['carbon_mean_mgcha']} MgC/ha\n"
+            f"Carbon total: {stats['carbon_total_mgc']} MgC"
+        )
+        fig.text(0.01, 0.01, summary, fontsize=8, va="bottom",
+                 bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8))
+
+    plt.tight_layout(rect=[0, 0.06, 1, 1])
+    out_path = out_dir / f"{patch_name}_carbon.png"
     fig.savefig(out_path, bbox_inches="tight")
     plt.close(fig)
+    print(f"[vis] Saved → {out_path}")
+    return out_path
 
 
-# ─── 2. Embedding → PCA RGB ──────────────────────────────────────────────────
-
-def _embedding_pca_rgb(
-    emb: np.ndarray,
-    spatial_shape: tuple,
-    cmap_name: str = "turbo",
-) -> np.ndarray:
-    """
-    Project (num_tokens, D) embedding to 3 PCA components → RGB image.
-    Mimics the cosine-similarity / feature visualisation in DINOv3 paper.
-    """
-    H, W = spatial_shape
-
-    if emb is None:
-        return np.zeros((H, W, 3), dtype=np.uint8)
-
-    n_tokens, D = emb.shape
-    # Expect grid of tokens; find closest square root
-    grid_side = int(np.sqrt(n_tokens))
-    if grid_side * grid_side < n_tokens:
-        # Drop CLS and register tokens if present
-        emb_spatial = emb[n_tokens - grid_side * grid_side :]
-    else:
-        emb_spatial = emb
-
-    try:
-        n_comp = min(3, emb_spatial.shape[0], emb_spatial.shape[1])
-        pca = PCA(n_components=n_comp)
-        proj = pca.fit_transform(emb_spatial)        # (grid², n_comp)
-
-        if n_comp == 3:
-            # Normalise each component to [0, 1]
-            for i in range(3):
-                lo, hi = proj[:, i].min(), proj[:, i].max()
-                proj[:, i] = (proj[:, i] - lo) / (hi - lo + 1e-8)
-
-            side = int(np.sqrt(proj.shape[0]))
-            rgb_tokens = proj[: side * side].reshape(side, side, 3)
-            # Resize to patch resolution
-            from PIL import Image as PILImage
-            pil = PILImage.fromarray((rgb_tokens * 255).astype(np.uint8), "RGB")
-            pil = pil.resize((W, H), PILImage.BILINEAR)
-            return np.array(pil)
-        else:
-            # Fall back to single-channel colourmap
-            side = int(np.sqrt(proj.shape[0]))
-            mono = proj[:side * side, 0].reshape(side, side)
-            return _apply_colormap(mono, cmap_name)
-
-    except Exception:
-        return np.zeros((H, W, 3), dtype=np.uint8)
-
-
-# ─── 3. Full-scene mosaic visual ─────────────────────────────────────────────
-
-def mosaic_visual(
-    rgb_full: np.ndarray,
-    mosaic: np.ndarray,
-    patches: List[Patch],
-    predictions: List[np.ndarray],
-    embeddings: List[Optional[np.ndarray]],
-    out_dir: Path,
-    cfg: dict,
-):
-    """
-    Save a 3-panel figure:
-      [Full RGB] | [Canopy Height Mosaic] | [Embedding Mosaic (PCA)]
-    Also saves each panel individually.
-    """
-    cmap_height = cfg["output"].get("colormap", "viridis")
-    cmap_emb = cfg["output"].get("embedding_colormap", "turbo")
-    save_emb = cfg["output"].get("save_embedding_heatmap", True)
-
-    H, W = mosaic.shape
-    vmin, vmax = 0.0, max(float(np.nanmax(mosaic)), 1.0)
-
-    # Build embedding mosaic
-    emb_mosaic = _build_embedding_mosaic(patches, embeddings, (H, W), cmap_emb) \
-        if save_emb else None
-
-    ncols = 3 if emb_mosaic is not None else 2
-    fig, axes = plt.subplots(1, ncols, figsize=(7 * ncols, 7), dpi=130)
-    fig.suptitle("CHMv2 Full-Scene Canopy Height — DINOv3", fontsize=13, fontweight="bold")
-
-    # Crop RGB to mosaic size
-    rgb_disp = rgb_full[:H, :W]
-
-    axes[0].imshow(rgb_disp)
-    axes[0].set_title("Input RGB (full scene)", fontsize=11)
-    axes[0].axis("off")
-
-    height_rgb = _apply_colormap(mosaic, cmap_height, vmin=vmin, vmax=vmax)
-    axes[1].imshow(height_rgb)
-    axes[1].set_title("Canopy Height Mosaic (m)", fontsize=11)
-    axes[1].axis("off")
-    _colorbar_legend(axes[1], cmap_height, vmin, vmax, "Height (m)")
-
-    if emb_mosaic is not None:
-        axes[2].imshow(emb_mosaic)
-        axes[2].set_title("DINOv3 Embedding Mosaic (PCA)", fontsize=11)
-        axes[2].axis("off")
-
-    plt.tight_layout()
-    out_path = out_dir / "mosaic_visualisation.png"
-    fig.savefig(out_path, bbox_inches="tight")
-    plt.close(fig)
-    print(f"[vis] Mosaic visual saved → {out_path}")
-
-    # Also save height-only image
-    _save_single_panel(height_rgb, out_dir / "mosaic_canopy_height.png",
-                       "Canopy Height Mosaic (m)", cmap_height, vmin, vmax)
-    if emb_mosaic is not None:
-        _save_single_panel(emb_mosaic, out_dir / "mosaic_embeddings_pca.png",
-                           "DINOv3 Embeddings (PCA)", None, None, None)
-
-
-def _save_single_panel(
-    img_rgb: np.ndarray,
-    path: Path,
-    title: str,
-    cmap: Optional[str],
-    vmin: Optional[float],
-    vmax: Optional[float],
-):
-    fig, ax = plt.subplots(figsize=(8, 8), dpi=130)
-    ax.imshow(img_rgb)
-    ax.set_title(title, fontsize=12, fontweight="bold")
-    ax.axis("off")
-    if cmap and vmin is not None:
-        _colorbar_legend(ax, cmap, vmin, vmax, "Height (m)")
-    plt.tight_layout()
-    fig.savefig(path, bbox_inches="tight")
-    plt.close(fig)
-    print(f"[vis] Saved → {path}")
-
-
-def _build_embedding_mosaic(
-    patches: List[Patch],
-    embeddings: List[Optional[np.ndarray]],
-    full_shape: tuple,
-    cmap_name: str,
-) -> Optional[np.ndarray]:
-    """
-    Stitch per-patch embedding PCA images into a full-scene embedding mosaic.
-    """
-    H, W = full_shape
-    canvas = np.zeros((H, W, 3), dtype=np.float32)
-    count  = np.zeros((H, W, 1), dtype=np.float32)
-
-    for patch, emb in zip(patches, embeddings):
-        if emb is None:
-            continue
-        ph = patch.row_end - patch.row_start
-        pw = patch.col_end - patch.col_start
-        emb_rgb = _embedding_pca_rgb(emb, (ph, pw), cmap_name).astype(np.float32)
-
-        r0 = patch.row_start
-        r1 = min(patch.row_end, H)
-        c0 = patch.col_start
-        c1 = min(patch.col_end, W)
-
-        canvas[r0:r1, c0:c1] += emb_rgb[: r1 - r0, : c1 - c0]
-        count[r0:r1, c0:c1]  += 1.0
-
-    count = np.where(count == 0, 1.0, count)
-    mosaic = np.clip(canvas / count, 0, 255).astype(np.uint8)
-    return mosaic
-
-
-# ─── 4. Save georeferenced GeoTIFF ───────────────────────────────────────────
-
-def save_geotiff(
-    array: np.ndarray,
-    profile: dict,
-    out_path: Path,
-    band_name: str = "canopy_height_m",
-):
-    out_profile = profile.copy()
-    
-    # Force the profile to recognize the specific NoData value
-    out_profile.update({
-        "dtype": "float32",
-        "count": 1,
-        "compress": "lzw",
-        "nodata": -9999.0, # Tell QGIS what to ignore
-    })
-    
-    for key in ("photometric", "tiled", "blockxsize", "blockysize"):
-        out_profile.pop(key, None)
-
-    # Safely convert NaN to the exact NoData float
-    arr = np.copy(array)
-    arr[np.isnan(arr)] = -9999.0
-
-    with rasterio.open(out_path, "w", **out_profile) as dst:
-        dst.write(arr.astype(np.float32), 1)
-        dst.set_band_description(1, band_name) # Safer than update_tags for some QGIS versions
-
-    print(f"[vis] GeoTIFF saved   → {out_path}")
+def save_tif(array: np.ndarray, out_path: Path, nodata: float = -9999.0):
+    """Save a float32 array as a single-band GeoTIFF (no CRS, pixel coords)."""
+    out_path = Path(out_path)
+    arr = np.where(np.isnan(array), nodata, array).astype(np.float32)
+    with rasterio.open(
+        out_path, "w", driver="GTiff",
+        height=arr.shape[0], width=arr.shape[1],
+        count=1, dtype=rasterio.float32,
+        nodata=nodata,
+    ) as dst:
+        dst.write(arr, 1)
+    print(f"[tif] Saved → {out_path}")

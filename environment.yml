@@ -1,38 +1,30 @@
-name: chmv2_v2
+name: carbon_tool
 channels:
   - conda-forge
-  - defaults
 dependencies:
   - python=3.11
   - pip
-  - numpy
-  - scipy
-  - scikit-learn
-  - matplotlib
-  - pillow
-  - pyyaml
-  - tqdm
-  - zarr
-  # Geospatial stack
-  - rasterio
-  - xarray
-  - dask
-  - zarr
-  - fsspec
-  - pyproj
-  - affine
-  # For torchgeo dependencies
-  - rasterio
   - pip:
-    # PyTorch with MPS support (macOS)
-    - torch
-    - torchvision
-    - transformers
-    - huggingface-hub
-    - torchgeo
-    - rioxarray
-    # STAC / Planetary Computer
-    - pystac-client
-    - planetary-computer
-    - stackstac
-    - odc-stac
+      - torch
+      - torchvision
+
+      - transformers>=4.56.0
+      - huggingface_hub
+      - accelerate
+
+      - rasterio
+      - pyproj
+      - planetary-computer
+      - pystac-client
+      - odc-stac
+
+      - Pillow
+      - numpy<2.0.0
+      - scipy
+      - pandas
+
+      - matplotlib
+      - scikit-learn
+      - tqdm
+      - PyYAML
+      - requests

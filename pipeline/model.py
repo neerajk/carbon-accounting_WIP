@@ -1,11 +1,11 @@
 """
 pipeline/model.py
 =================
-Load CHMv2 model and processor from HuggingFace Hub.
+Load CHMv2 (DINOv3) model and processor from HuggingFace Hub.
 """
 
 import torch
-from transformers import CHMv2ForDepthEstimation, CHMv2ImageProcessor
+from transformers import CHMv2ForDepthEstimation, CHMv2ImageProcessorFast
 
 
 def load_model_and_processor(cfg: dict):
@@ -14,7 +14,7 @@ def load_model_and_processor(cfg: dict):
 
     Returns
     -------
-    model      : CHMv2ForDepthEstimation  (in eval mode)
+    model      : CHMv2ForDepthEstimation  (eval mode)
     processor  : CHMv2ImageProcessorFast
     device     : torch.device
     """
@@ -25,14 +25,13 @@ def load_model_and_processor(cfg: dict):
     device = torch.device(device_str)
     dtype = torch.float32 if dtype_str == "float32" else torch.float16
 
-    print(f"[model] Loading processor from  : {model_id}")
-    processor = CHMv2ImageProcessor.from_pretrained(model_id)
-
-    print(f"[model] Loading model weights from: {model_id}")
+    print(f"[model] Loading {model_id}")
     print(f"[model] Device={device}  dtype={dtype}")
+
+    processor = CHMv2ImageProcessorFast.from_pretrained(model_id)
     model = CHMv2ForDepthEstimation.from_pretrained(model_id, torch_dtype=dtype)
     model = model.to(device)
     model.eval()
-    print("[model] Model ready.\n")
 
+    print("[model] Ready.\n")
     return model, processor, device
